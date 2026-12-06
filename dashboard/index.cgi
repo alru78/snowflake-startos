@@ -15,6 +15,7 @@ LOG_FILE="${LOG_FILE:-/data/snowflake.log}"
 METRICS_URL="${METRICS_URL:-http://127.0.0.1:9999/internal/metrics}"
 STORE_FILE="${STORE_FILE:-/data/store.json}"
 NET_DIR="${NET_DIR:-/data/network}"
+PORT_RANGE="${PORT_RANGE:-30000:30249}"
 
 printf 'Content-Type: text/html; charset=utf-8\r\n\r\n'
 
@@ -124,12 +125,15 @@ cat <<'HTML'
   .cty .v { font-variant-numeric: tabular-nums; color: var(--dim); text-align: right; white-space: nowrap; }
   .cty .v b { color: var(--fg); font-weight: 600; }
 
-  .caprow { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; align-items: stretch; }
+  .caprow { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; align-items: stretch; }
+  .caprow.one { grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); }
+  .gpair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .caprow.one .gpair { grid-template-columns: 1fr; }
   .caprow > .grid { margin-bottom: 0; grid-template-columns: 1fr; grid-auto-rows: 1fr; }
   .caprow > .grid .card.mini { display: flex; flex-direction: column; justify-content: center; }
-  .caprow.solo { display: block; }
-  .caprow.solo > .grid { grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); grid-auto-rows: auto; }
-  @media (max-width: 640px) { .caprow { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) { .caprow, .caprow.one { grid-template-columns: 1fr; } }
+  @media (max-width: 420px) { .gpair { grid-template-columns: 1fr; } }
+  .bad { color: var(--red); }
   .gauge-card { min-height: 0; }
   .gsvg { display: block; width: 100%; max-width: 240px; margin: 0 auto; }
   .gsvg .gval { font: 700 22px var(--mono); fill: var(--fg); }
@@ -184,12 +188,20 @@ cat <<'HTML'
     </div>
   </div>
 
-  <div class="caprow solo" id="caprow">
+  <div class="caprow one" id="caprow">
+  <div class="gpair">
+  <div class="card gauge-card" id="portcard">
+    <div class="lbl">Port capacity · now <i>G1</i></div>
+    <div id="portgauge"></div>
+    <div class="meta gmeta"><span id="portword"></span><span id="portdetail"></span></div>
+    <div class="meta" id="portmeta"></div>
+  </div>
   <div class="card gauge-card" id="netcard" hidden>
-    <div class="lbl">Network share · 7d <i>G1</i></div>
+    <div class="lbl">Network share · 7d <i>G2</i></div>
     <div id="netgauge"></div>
     <div class="meta gmeta"><span id="netword"></span><span id="netdetail"></span></div>
     <div class="meta" id="netmeta"></div>
+  </div>
   </div>
   <div class="grid compact">
     <div class="card mini">
@@ -266,6 +278,15 @@ END {
   for (k in cnt) { printf "%s[\"%s\",%d]", (first ? "" : ","), k, cnt[k]; first = 0 }
   print "];"
 }'
+
+# Port capacity: each client the proxy serves holds one UDP port from its
+# -ephemeral-ports-range, so the sockets bound in that range are its concurrent clients.
+PORT_FIRST=${PORT_RANGE%%:*}; PORT_LAST=${PORT_RANGE##*:}
+case "$PORT_FIRST$PORT_LAST" in '' | *[!0-9]*) PORT_FIRST=30000; PORT_LAST=30249 ;; esac
+cat /proc/net/udp /proc/net/udp6 2>/dev/null | awk -v lo="$PORT_FIRST" -v hi="$PORT_LAST" '
+  function hex(s,   i, n) { n = 0; s = toupper(s); for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1; return n }
+  $2 ~ /:/ { ok = 1; split($2, a, ":"); p = hex(a[2]); if (p >= lo && p <= hi) used[p] = 1 }
+  END { n = 0; for (k in used) n++; printf "// [UDP ports in use, ports in the range]; null if /proc/net/udp was unreadable\nconst PORTS = %s;\n", ok ? "[" n "," (hi - lo + 1) "]" : "null" }'
 
 # Network comparison: the setting (unset / on / off) and, while on, the broker's daily totals
 # kept by network-stats.sh. Only the three words, dates and digits reach the script.
@@ -430,7 +451,7 @@ const hm = $("heat");
 // end around 18:30 UTC, so single days shift a little against the proxy's UTC days.
 function drawNetwork() {
   if (NETCMP === "off") return;
-  $("caprow").classList.remove("solo"); $("netcard").hidden = false;
+  $("caprow").classList.remove("one"); $("netcard").hidden = false;
   const day = t => new Date(t).toISOString().slice(0, 10);
   const B = new Map(BROKER.map(([d, m, p, s]) => [d, { m, p, s }]));
   const share = skip => {
@@ -488,6 +509,30 @@ function gauge(x, xp, warn, tip) {
   return s.replace("<title></title>", "<title>" + tip.replace(/[<&]/g, "") + "</title>");
 }
 drawNetwork();
+
+// port capacity right now: ports held by connected clients / ports in the range
+function drawPorts() {
+  if (!PORTS || !PORTS[1]) { $("portgauge").innerHTML = pctGauge(0, "ports unreadable"); $("portword").textContent = "● no data"; $("portword").className = "dimw"; $("portmeta").textContent = "/proc/net/udp was not readable"; return; }
+  const [used, total] = PORTS, pct = used / total * 100;
+  $("portgauge").innerHTML = pctGauge(pct, `${used} of ${total} UDP ports in use`);
+  const w = $("portword");
+  w.textContent = pct >= 90 ? "● at cap" : pct >= 75 ? "● busy" : "● headroom";
+  w.className = pct >= 90 ? "bad" : pct >= 75 ? "down" : "up";
+  $("portdetail").innerHTML = `<b>${used}</b> / ${total} UDP ports`;
+  $("portmeta").textContent = "concurrent clients · at cap, the broker can't send it more";
+}
+function pctGauge(pct, tip) {
+  const cx = 70, cy = 66, r = 54, sw = 11, f = v => Math.max(0, Math.min(1, v / 100));
+  const at = v => { const a = Math.PI * (1 - f(v)); return [cx + r * Math.cos(a), cy - r * Math.sin(a)]; };
+  const arc = v => { const [x, y] = at(v); return `M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)}`; };
+  const col = pct >= 90 ? "var(--red)" : pct >= 75 ? "var(--amber)" : "var(--green)";
+  let s = `<svg class="gsvg" viewBox="0 0 140 78" role="img"><title></title><path d="${arc(100)}" fill="none" stroke="var(--faint)" stroke-width="${sw}"/>`;
+  if (pct > 0.5) s += `<path d="${arc(pct)}" fill="none" stroke="${col}" stroke-width="${sw}" style="filter:drop-shadow(0 0 5px ${col})"/>`;
+  s += `<text x="${cx}" y="${cy - 6}" text-anchor="middle" class="gval">${Math.round(pct)}%</text>` +
+    `<text x="${cx - r}" y="${cy + 11}" text-anchor="middle">0</text><text x="${cx + r}" y="${cy + 11}" text-anchor="middle">100</text></svg>`;
+  return s.replace("<title></title>", "<title>" + tip.replace(/[<&]/g, "") + "</title>");
+}
+drawPorts();
 
 // live uptime counter from the proxy's last start
 function fmt(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60);

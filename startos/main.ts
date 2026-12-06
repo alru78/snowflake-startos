@@ -74,6 +74,10 @@ export const main = sdk.setupMain(async ({ effects }) => {
             '-u',
             'snowflake',
           ],
+          // the dashboard's Port capacity gauge counts the proxy's UDP sockets in this range
+          env: {
+            PORT_RANGE: `${proxyUdpStartPort}:${proxyUdpStartPort + proxyUdpPortCount - 1}`,
+          },
         },
         ready: {
           display: i18n('Dashboard'),
