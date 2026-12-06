@@ -1,8 +1,7 @@
 #!/bin/sh
-# Opt-in network comparison. Runs only while it is turned on (Actions → Enable network
-# comparison). Once a day it downloads the Snowflake broker's public metrics page — the same
-# page for everyone, with nothing about this proxy in the request — and keeps one line per day
-# for the dashboard: date, client matches, active proxies, standalone proxies.
+# Network comparison for the dashboard. Once a day it downloads the Snowflake broker's public
+# metrics page (the proxy already polls the same host all the time) and keeps one line per day:
+# date, client matches, active proxies, standalone proxies.
 URL="${BROKER_URL:-https://snowflake-broker.torproject.net/metrics}"
 DIR=/data/network
 OUT="$DIR/broker-daily.csv"

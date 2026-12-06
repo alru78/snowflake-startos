@@ -8,12 +8,10 @@
 # trends, daily totals, the weekday x hour heatmap) is computed by the page's
 # script from that one list of hourly summaries, so they always agree.
 #
-# Network comparison (opt-in, Actions → Enable network comparison): network-stats.sh keeps
-# the broker's daily totals in /data/network/broker-daily.csv; this page only reads that file
-# and never contacts anyone itself.
+# Network comparison: network-stats.sh keeps the broker's daily totals in
+# /data/network/broker-daily.csv; this page only reads that file and never contacts anyone itself.
 LOG_FILE="${LOG_FILE:-/data/snowflake.log}"
 METRICS_URL="${METRICS_URL:-http://127.0.0.1:9999/internal/metrics}"
-STORE_FILE="${STORE_FILE:-/data/store.json}"
 NET_DIR="${NET_DIR:-/data/network}"
 PORT_RANGE="${PORT_RANGE:-30000:30249}"
 
@@ -126,12 +124,10 @@ cat <<'HTML'
   .cty .v b { color: var(--fg); font-weight: 600; }
 
   .caprow { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 12px; margin-bottom: 12px; align-items: stretch; }
-  .caprow.one { grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); }
   .gpair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .caprow.one .gpair { grid-template-columns: 1fr; }
   .caprow > .grid { margin-bottom: 0; grid-template-columns: 1fr; grid-auto-rows: 1fr; }
   .caprow > .grid .card.mini { display: flex; flex-direction: column; justify-content: center; }
-  @media (max-width: 640px) { .caprow, .caprow.one { grid-template-columns: 1fr; } }
+  @media (max-width: 640px) { .caprow { grid-template-columns: 1fr; } }
   @media (max-width: 420px) { .gpair { grid-template-columns: 1fr; } }
   .bad { color: var(--red); }
   .gauge-card { min-height: 0; }
@@ -140,7 +136,7 @@ cat <<'HTML'
   .gauge-card .meta b { color: var(--fg); font-weight: 600; }
   .gmeta { justify-content: space-between; margin-top: 2px; }
   .dimw { color: var(--dim); }
-  .gauge-card.off .gsvg { opacity: .55; }
+  .gauge-card.wait .gsvg { opacity: .55; }
 
   footer { font: 11px var(--mono); color: var(--faint); margin-top: 16px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 </style>
@@ -188,15 +184,15 @@ cat <<'HTML'
     </div>
   </div>
 
-  <div class="caprow one" id="caprow">
+  <div class="caprow" id="caprow">
   <div class="gpair">
   <div class="card gauge-card" id="portcard">
-    <div class="lbl">Port capacity · now <i>G1</i></div>
+    <div class="lbl">Ports in use · now <i>G1</i></div>
     <div id="portgauge"></div>
     <div class="meta gmeta"><span id="portword"></span><span id="portdetail"></span></div>
     <div class="meta" id="portmeta"></div>
   </div>
-  <div class="card gauge-card" id="netcard" hidden>
+  <div class="card gauge-card" id="netcard">
     <div class="lbl">Network share · 7d <i>G2</i></div>
     <div id="netgauge"></div>
     <div class="meta gmeta"><span id="netword"></span><span id="netdetail"></span></div>
@@ -279,23 +275,22 @@ END {
   print "];"
 }'
 
-# Port capacity: each client the proxy serves holds one UDP port from its
-# -ephemeral-ports-range, so the sockets bound in that range are its concurrent clients.
+# Ports in use: UDP sockets bound in the proxy's -ephemeral-ports-range. Pion's ICE may bind
+# more than one per client (IPv4 and IPv6, several interfaces), so this is ports, not clients.
 PORT_FIRST=${PORT_RANGE%%:*}; PORT_LAST=${PORT_RANGE##*:}
 case "$PORT_FIRST$PORT_LAST" in '' | *[!0-9]*) PORT_FIRST=30000; PORT_LAST=30249 ;; esac
 cat /proc/net/udp /proc/net/udp6 2>/dev/null | awk -v lo="$PORT_FIRST" -v hi="$PORT_LAST" '
   function hex(s,   i, n) { n = 0; s = toupper(s); for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1; return n }
+  /local_address/ { ok = 1 }
   $2 ~ /:/ { ok = 1; split($2, a, ":"); p = hex(a[2]); if (p >= lo && p <= hi) used[p] = 1 }
   END { n = 0; for (k in used) n++; printf "// [UDP ports in use, ports in the range]; null if /proc/net/udp was unreadable\nconst PORTS = %s;\n", ok ? "[" n "," (hi - lo + 1) "]" : "null" }'
 
-# Network comparison: the setting (unset / on / off) and, while on, the broker's daily totals
-# kept by network-stats.sh. Only the three words, dates and digits reach the script.
-NET=$(sed -n 's/.*"networkComparison"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$STORE_FILE" 2>/dev/null | head -n 1)
-case "$NET" in on | off) ;; *) NET=unset ;; esac
+# Network comparison: the broker's daily totals kept by network-stats.sh.
+# Only dates and digits reach the script.
 num() { v=$(cat "$1" 2>/dev/null); case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$v" ;; esac; }
-printf 'const NETCMP = "%s", NET_OK = %s, NET_TRY = %s;\n' "$NET" "$(num "$NET_DIR/last-ok")" "$(num "$NET_DIR/last-attempt")"
+printf 'const NET_OK = %s, NET_TRY = %s;\n' "$(num "$NET_DIR/last-ok")" "$(num "$NET_DIR/last-attempt")"
 printf '// [broker day (UTC), client matches, active proxies, standalone proxies], oldest first\nconst BROKER = ['
-[ "$NET" = on ] && tail -n 60 "$NET_DIR/broker-daily.csv" 2>/dev/null | awk -F, '
+tail -n 60 "$NET_DIR/broker-daily.csv" 2>/dev/null | awk -F, '
   $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
     printf "%s[\"%s\",%d,%d,%d]", (n++ ? "," : ""), $1, $2, $3, $4 + 0 }'
 printf '];\n'
@@ -446,12 +441,10 @@ const hm = $("heat");
   });
 });
 
-// network comparison (opt-in): this proxy's share of all client matches the broker reported
+// network comparison: this proxy's share of all client matches the broker reported
 // over the last 7 complete days, against an average proxy (1 / active proxies). Broker days
 // end around 18:30 UTC, so single days shift a little against the proxy's UTC days.
 function drawNetwork() {
-  if (NETCMP === "off") return;
-  $("caprow").classList.remove("one"); $("netcard").hidden = false;
   const day = t => new Date(t).toISOString().slice(0, 10);
   const B = new Map(BROKER.map(([d, m, p, s]) => [d, { m, p, s }]));
   const share = skip => {
@@ -467,29 +460,24 @@ function drawNetwork() {
   const last = BROKER.length ? BROKER[BROKER.length - 1] : null;
   const cur = share(1), prev = share(8), avg = last && last[2] ? 1e6 / last[2] : null;
   const word = $("netword"), when = s => new Date(s * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
-  if (NETCMP !== "on" || cur == null || !avg) {
-    $("netcard").classList.add("off");
-    $("netgauge").innerHTML = gauge(0, null, false, "network comparison " + NETCMP);
+  if (cur == null || !avg) {
+    $("netcard").classList.add("wait");
+    $("netgauge").innerHTML = gauge(0, null, false, "network comparison: waiting for data");
     word.className = "dimw";
-    if (NETCMP !== "on") {
-      word.textContent = "● off";
-      $("netmeta").textContent = "Compare with the Snowflake network: run Actions → Enable network comparison. Fetches public Tor Project statistics once a day.";
-    } else {
-      word.textContent = "● waiting for data";
-      $("netmeta").textContent = NET_OK ? "needs 4 days of this proxy's summaries in the last week · broker data from " + when(NET_OK)
-        : NET_TRY ? "last download attempt " + when(NET_TRY) + " · next try within the hour" : "first download starts with the service";
-    }
+    word.textContent = "● waiting for data";
+    $("netmeta").textContent = NET_OK ? "needs 4 days of this proxy's summaries in the last week · broker data from " + when(NET_OK)
+      : NET_TRY ? "last download attempt " + when(NET_TRY) + " · next try within the hour" : "first download starts with the service";
     return;
   }
   const x = cur / avg, xp = prev == null ? null : prev / avg;
   // "falling" only when the network itself held steady: then the drop is this proxy's own
   const nNow = netAvg(1), nPrev = netAvg(8);
   const fell = prev != null && cur < prev * .75 && nNow && nPrev && Math.abs(nNow / nPrev - 1) < .10;
-  $("netgauge").innerHTML = gauge(x, xp, fell, `${cur.toFixed(0)} per million of all Snowflake client matches over 7 days = ×${x.toFixed(1)} an average proxy`);
+  $("netgauge").innerHTML = gauge(x, xp, fell, `${cur.toFixed(0)} per million of all Snowflake client matches over 7 days = ×${x.toFixed(1)} the average over all ${last[2].toLocaleString("en-US")} proxy IPs the broker saw that day, most of them short-lived browser proxies`);
   word.textContent = fell ? "● falling" : x >= 1.25 ? "● above avg" : x >= .8 ? "● average" : "● below avg";
   word.className = fell ? "down" : x >= 1.25 ? "up" : x >= .8 ? "" : "dimw";
   $("netdetail").innerHTML = `<b>${cur.toFixed(0)}</b> per M of all matches`;
-  $("netmeta").textContent = (prev != null ? `prev 7d ${prev.toFixed(0)} per M · ` : "") + `vs ${last[2].toLocaleString("en-US")} proxies · broker data ${when(NET_OK)}`;
+  $("netmeta").textContent = (prev != null ? `prev 7d ${prev.toFixed(0)} per M · ` : "") + `avg over ${last[2].toLocaleString("en-US")} proxy IPs/day, mostly browser · broker data ${when(NET_OK)}`;
 }
 // arc 0–10× the average; grey up to 1× (the average), faint tint above it; white mark = previous 7 days
 function gauge(x, xp, warn, tip) {
@@ -510,7 +498,7 @@ function gauge(x, xp, warn, tip) {
 }
 drawNetwork();
 
-// port capacity right now: ports held by connected clients / ports in the range
+// UDP ports in use right now / ports in the range (ports, not clients: one client may hold several)
 function drawPorts() {
   if (!PORTS || !PORTS[1]) { $("portgauge").innerHTML = pctGauge(0, "ports unreadable"); $("portword").textContent = "● no data"; $("portword").className = "dimw"; $("portmeta").textContent = "/proc/net/udp was not readable"; return; }
   const [used, total] = PORTS, pct = used / total * 100;
@@ -519,7 +507,7 @@ function drawPorts() {
   w.textContent = pct >= 90 ? "● at cap" : pct >= 75 ? "● busy" : "● headroom";
   w.className = pct >= 90 ? "bad" : pct >= 75 ? "down" : "up";
   $("portdetail").innerHTML = `<b>${used}</b> / ${total} UDP ports`;
-  $("portmeta").textContent = "concurrent clients · at cap, the broker can't send it more";
+  $("portmeta").textContent = "of the proxy's range · when it is full, new client connections fail";
 }
 function pctGauge(pct, tip) {
   const cx = 70, cy = 66, r = 54, sw = 11, f = v => Math.max(0, Math.min(1, v / 100));
