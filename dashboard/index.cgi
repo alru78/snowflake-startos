@@ -449,7 +449,10 @@ function drawNetwork() {
   const B = new Map(BROKER.map(([d, m, p, s]) => [d, { m, p, s }]));
   const share = skip => {
     const want = new Set();
-    for (let i = skip; i < skip + 7; i++) { const k = day(now - i * 24 * H); if (B.has(k)) want.add(k); }
+    for (let i = skip; i < skip + 7; i++) {
+      const k = day(now - i * 24 * H);
+      if (B.has(k) && firstT <= Date.parse(k) + H) want.add(k);
+    }
     if (want.size < 4) return null;
     let conn = 0, net = 0;
     for (const r of rows) if (want.has(r.iso.slice(0, 10))) conn += r.c;
