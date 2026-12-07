@@ -54,21 +54,23 @@ Three daemons share one subcontainer:
 
 The proxy runs with upstream's defaults — broker, STUN servers, relay pattern, unlimited capacity, hourly summaries — plus three flags. `-log` makes it append its event log (start, NAT type, hourly summary) to a file on the data volume as well as to stderr, which is what the dashboard reads; `-metrics` binds a Prometheus endpoint on loopback port 9999, which is what the health check probes, since the proxy opens no other TCP port; the dashboard also reads its per-country connection counters from it. `-ephemeral-ports-range` pins its WebRTC ports to the range the Proxy Relay Ports interface publishes (see [Network Access and Interfaces](#network-access-and-interfaces)).
 
-The dashboard is `dashboard/index.cgi`, installed as `/www/cgi-bin/index.cgi`. `httpd` runs it for every request to `/`: one `awk` pass over the log extracts the hourly summaries, the latest NAT type and the last `Proxy starting` line into a small JSON-like data block, and the page's inline script computes every figure from that one list — rolling 24-hour and 7-day windows anchored to the request time with trends against the preceding window (shown only once the log covers it), daily totals, the cumulative total, peak hourly throughput, and a weekday-by-summary-hour-ending (UTC) heatmap of average MB per hour. A second `awk` pass reads `tor_snowflake_proxy_connections_total{country=…}` from `http://127.0.0.1:9999/internal/metrics` (busybox `wget`) for the clients-by-country panel; those counters are in memory and reset when the proxy restarts, so the panel covers the time since the last `Proxy starting` line, folds unparseable or empty codes into `??` (shown as Unknown), and says so when the endpoint is unreachable. The seven-day sparkline uses seven rolling 24-hour buckets, including empty ones; the daily average and its sparkline both normalize by logged hours (24 summaries per day), not elapsed calendar days. So the page is always current, all figures agree with each other, and there is no generator loop. It loads nothing from outside the server (no web fonts or CDN scripts) and refreshes itself every five minutes.
+The dashboard is `dashboard/index.cgi`, installed as `/www/cgi-bin/index.cgi`. `httpd` runs it for every request to `/`: one `awk` pass over the log extracts the hourly summaries, the latest NAT type and the last `Proxy starting` line into a small JSON-like data block, and the page's inline script computes its historical proxy figures from that one list — rolling 24-hour and 7-day windows anchored to the request time with trends against the preceding window (shown only once the log covers it), daily totals, the cumulative total, peak hourly throughput, and a weekday-by-summary-hour-ending (UTC) heatmap of average MB per hour. A second `awk` pass reads `tor_snowflake_proxy_connections_total{country=…}` from `http://127.0.0.1:9999/internal/metrics` (busybox `wget`) for the clients-by-country panel; those counters are in memory and reset when the proxy restarts, so the panel covers the time since the last `Proxy starting` line, folds unparseable or empty codes into `??` (shown as Unknown), and says so when the endpoint is unreachable. The seven-day sparkline uses seven rolling 24-hour buckets, including empty ones; the daily average and its sparkline both normalize by logged hours (24 summaries per day), not elapsed calendar days. So the page is always current, all figures agree with each other, and there is no generator loop. It loads nothing from outside the server (no web fonts or CDN scripts) and refreshes itself every five minutes.
 
-The **Ports in use · now** gauge counts the distinct UDP ports bound in the proxy's ephemeral range in `/proc/net/udp` and `/proc/net/udp6`. It counts ports, not clients: Pion's ICE can bind more than one socket per peer connection (IPv4 and IPv6, several interfaces). The range is this package's own setting, from `utils.ts` through the `dashboard` daemon's `PORT_RANGE` environment variable; the broker does not know about it. It is shown as a percentage of the range (headroom < 75 %, busy, at cap ≥ 90 %); when the range is full, new client connections fail to bind. It is a snapshot at request time, since the package keeps no port history.
+The **Ports in use · now** gauge counts distinct UDP port numbers in the proxy's range from `/proc/net/udp` and `/proc/net/udp6`. The range comes from `utils.ts` through the dashboard daemon's `PORT_RANGE` environment variable. The gauge shows headroom below 75%, busy from 75%, and near cap from 90%. Pion's ICE can bind multiple sockets per connection, and a port bound on one address may still be available on another. This is a snapshot of port use, not remaining client capacity.
 
-The **Network share** gauge compares the proxy with the whole network. The CGI reads the last 60 lines of `/data/network/broker-daily.csv` (date, client matches, active proxies, standalone proxies, as written by `network-stats.sh`). The script then divides the proxy's connections over the last 7 complete UTC days by the broker's client matches on the same days, counting only days the broker reported and the proxy's log covers from the start (at least 4 of the 7) and shows the result per million and as a multiple of an average proxy (1 / `snowflake-ips-total` on the latest broker day: the day's distinct proxy IPs, most of them short-lived browser-extension proxies, so an always-on proxy nearly always reads above average) on a 0–10× arc. The grey part of the track runs up to 1× (the average), a white mark shows the previous 7 days, and the status word reads above avg (≥ 1.25×), average, below avg, or falling (amber: down by more than a quarter week on week while the network's own matches changed by less than 10 %). Broker days end around 18:30 UTC, so a single day shifts a little against the proxy's UTC days. Until the first download and 4 days of summaries exist, the card is greyed out and says what it is waiting for. The page itself never fetches anything.
+The **Network share** gauge uses the last 60 lines of `/data/network/broker-daily.csv` (date, client matches, active proxies, standalone proxies). Each 7-day window uses only complete UTC dates reported by the broker and covered by the proxy's log, with at least 4 dates required. Downtime after the log starts contributes zero; dates before it starts are unknown. The result is completed proxy connections per million broker matches, shown as a multiple of `1 / snowflake-ips-total` for the latest broker day. Broker days end around 18:30 UTC, so the dates match but the reporting intervals are not identical.
+
+The gauge runs from 0–10×, with a white mark when the previous window has enough data. It shows **falling** if share drops by more than a quarter while mean daily broker matches across the same compared dates change by less than 10%. The card waits when there are fewer than 4 shared dates in the latest window.
 
 ## Volume and Data Layout
 
-One volume, holding the proxy's log.
+One volume holds the proxy's log and the broker cache.
 
 | Volume | Mount Point | Purpose                                                                                      |
 | ------ | ----------- | -------------------------------------------------------------------------------------------- |
 | `main` | `/data`     | `snowflake.log`, the event log the dashboard is built from; `network/` (broker daily totals) |
 
-The log is append-only and grows by a few lines an hour: it holds no client addresses (upstream's logging scrubs them unless `-unsafe-logging` is passed, which the package never does). `network/broker-daily.csv` keeps at most 400 days of network-wide totals, about 15 KB, plus `last-ok` and `last-attempt` timestamps. Nothing else is stored.
+The log is append-only and grows by a few lines an hour: it holds no client addresses (upstream's logging scrubs them unless `-unsafe-logging` is passed, which the package never does). `network/broker-daily.csv` holds up to 400 days of network-wide totals, about 15 KB. Its modification time records the last successful refresh; the `network/last-attempt` marker's modification time records the latest attempt.
 
 ## File Models
 
@@ -80,7 +82,7 @@ None.
 
 ## Network Access and Interfaces
 
-Two interfaces. The proxy listens on a range of UDP ports (`-ephemeral-ports-range 30000:30249`) for WebRTC/ICE peer connections with Snowflake clients; each client's connection holds one of these ports for as long as it lasts, so the range's size also caps how many clients can be relaying through this proxy at once.
+Two interfaces. The proxy binds UDP ports in the range `30000:30249` for WebRTC/ICE peer connections with Snowflake clients.
 
 | Interface         | Id          | Type | Port        | Description                                                           |
 | ----------------- | ----------- | ---- | ----------- | --------------------------------------------------------------------- |
@@ -89,7 +91,7 @@ Two interfaces. The proxy listens on a range of UDP ports (`-ephemeral-ports-ran
 
 The dashboard is bound on the `ui-multi` MultiHost over plain HTTP and is not masked; it's read-only and holds nothing sensitive, but does reveal that this server runs a Snowflake proxy and how much it relays. The proxy range is bound separately on its own `proxy-udp` MultiHost via `bindPortRange`/`createRangeInterface`.
 
-The proxy makes outbound connections to the Snowflake broker (HTTPS) and to STUN servers to learn its public address and NAT type, plus outbound WebSocket to the Snowflake bridge it relays clients to; WebRTC (UDP, within the ephemeral range above) carries the actual relayed traffic and is negotiated in both directions with clients. `network-stats.sh` also downloads `https://snowflake-broker.torproject.net/metrics` (busybox `wget`) at most once every 20 hours, retrying hourly after a failure. The request is the same public page for everyone and names nothing about this proxy, and it goes to the same host the proxy already polls all the time. None of this needs port forwarding to work — the proxy runs and relays clients fine without it — but a NAT that lets UDP in freely ("open" on the dashboard; "unrestricted" before Snowflake 2.15) can also serve clients whose own NAT is restrictive, and is worth having if the router allows it.
+The proxy makes outbound connections to the Snowflake broker (HTTPS) and to STUN servers to learn its public address and NAT type, plus outbound WebSocket to the Snowflake bridge it relays clients to; WebRTC (UDP, within the ephemeral range above) carries the actual relayed traffic and is negotiated in both directions with clients. `network-stats.sh` downloads `https://snowflake-broker.torproject.net/metrics` with BusyBox `wget`. It waits at least 20 hours after a successful refresh and at least an hour between attempts even across restarts. A failed refresh leaves the previous cache intact. The request goes to the same host the proxy polls and contains no proxy statistics. None of this needs port forwarding to work — the proxy runs and relays clients fine without it — but a NAT that lets UDP in freely ("open" on the dashboard; "unrestricted" before Snowflake 2.15) can also serve clients whose own NAT is restrictive, and is worth having if the router allows it.
 
 ## Installation and First-Run Flow
 
@@ -105,7 +107,7 @@ None. This package raises no tasks, so the service is never held on a prompt and
 
 ## Health Checks
 
-One check per daemon.
+Two health checks are displayed. The broker cache does not gate service readiness.
 
 | Check       | Displayed         | Method                                    |
 | ----------- | ----------------- | ----------------------------------------- |
@@ -118,12 +120,12 @@ One check per daemon.
 
 ## Backups and Restore
 
-The `main` volume is copied wholesale — `sdk.Backups.ofVolumes('main')` — so a backup is the event log, and a restored instance starts with its dashboard history intact. The proxy has no identity and nothing to re-establish: it registers with the broker afresh on every start.
+The `main` volume is copied wholesale — `sdk.Backups.ofVolumes('main')` — so a restored instance keeps both the event log and the broker cache. The proxy has no identity and nothing to re-establish: it registers with the broker afresh on every start.
 
 ## Limitations and Differences
 
 1. **No configuration.** Capacity, broker, STUN servers, relay pattern and the summary interval all stay at upstream's defaults; there is no action to change them.
-2. **Statistics come from the log, not from the proxy.** The dashboard adds up the hourly summaries the proxy writes, so it lags real time by up to an hour, shows nothing for the first hour, and starts from zero on a fresh install.
+2. **Local history comes from hourly summaries.** Bandwidth and connection history can lag by up to an hour. A fresh install has no local history until its first summary.
 3. **The dashboard's history is only as old as the log.** Deleting `snowflake.log` resets it.
 
 ---

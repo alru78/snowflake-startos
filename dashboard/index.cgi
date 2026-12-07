@@ -8,11 +8,11 @@
 # trends, daily totals, the weekday x hour heatmap) is computed by the page's
 # script from that one list of hourly summaries, so they always agree.
 #
-# Network comparison: network-stats.sh keeps the broker's daily totals in
-# /data/network/broker-daily.csv; this page only reads that file and never contacts anyone itself.
+# The CGI never contacts the broker.
 LOG_FILE="${LOG_FILE:-/data/snowflake.log}"
 METRICS_URL="${METRICS_URL:-http://127.0.0.1:9999/internal/metrics}"
 NET_DIR="${NET_DIR:-/data/network}"
+NET_FILE="$NET_DIR/broker-daily.csv"
 PORT_RANGE="${PORT_RANGE:-30000:30249}"
 
 printf 'Content-Type: text/html; charset=utf-8\r\n\r\n'
@@ -285,12 +285,11 @@ cat /proc/net/udp /proc/net/udp6 2>/dev/null | awk -v lo="$PORT_FIRST" -v hi="$P
   $2 ~ /:/ { ok = 1; split($2, a, ":"); p = hex(a[2]); if (p >= lo && p <= hi) used[p] = 1 }
   END { n = 0; for (k in used) n++; printf "// [UDP ports in use, ports in the range]; null if /proc/net/udp was unreadable\nconst PORTS = %s;\n", ok ? "[" n "," (hi - lo + 1) "]" : "null" }'
 
-# Network comparison: the broker's daily totals kept by network-stats.sh.
-# Only dates and digits reach the script.
-num() { v=$(cat "$1" 2>/dev/null); case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$v" ;; esac; }
-printf 'const NET_OK = %s, NET_TRY = %s;\n' "$(num "$NET_DIR/last-ok")" "$(num "$NET_DIR/last-attempt")"
+printf 'const NET_OK = %s, NET_TRY = %s;\n' \
+  "$(date -r "$NET_FILE" +%s 2>/dev/null || echo 0)" \
+  "$(date -r "$NET_DIR/last-attempt" +%s 2>/dev/null || echo 0)"
 printf '// [broker day (UTC), client matches, active proxies, standalone proxies], oldest first\nconst BROKER = ['
-tail -n 60 "$NET_DIR/broker-daily.csv" 2>/dev/null | awk -F, '
+tail -n 60 "$NET_FILE" 2>/dev/null | awk -F, '
   $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
     printf "%s[\"%s\",%d,%d,%d]", (n++ ? "," : ""), $1, $2, $3, $4 + 0 }'
 printf '];\n'
@@ -367,8 +366,8 @@ for (const r of w7) weekSlots[bucketIndex(r.t, 7, 24 * H)] += r.kb / 1e6;
 // daily totals (UTC dates) for the avg / all-time sparklines
 const byDay = new Map();
 for (const r of rows) {
-  const k = r.iso.slice(0, 10), day = byDay.get(k) || { gb: 0, hours: 0 };
-  day.gb += r.kb / 1e6; day.hours++;
+  const k = r.iso.slice(0, 10), day = byDay.get(k) || { gb: 0, hours: 0, connections: 0 };
+  day.gb += r.kb / 1e6; day.hours++; day.connections += r.c;
   byDay.set(k, day);
 }
 let totalGB = 0, totalHours = 0;
@@ -441,87 +440,97 @@ const hm = $("heat");
   });
 });
 
-// network comparison: this proxy's share of all client matches the broker reported
-// over the last 7 complete days, against an average proxy (1 / active proxies). Broker days
-// end around 18:30 UTC, so single days shift a little against the proxy's UTC days.
+const gx = 70, gy = 66, gr = 54, gw = 11;
+function gaugePoint(fraction, radius = gr) {
+  const a = Math.PI * (1 - Math.max(0, Math.min(1, fraction)));
+  return [(gx + radius * Math.cos(a)).toFixed(2), (gy - radius * Math.sin(a)).toFixed(2)];
+}
+function gaugeArc(from, to, color, attrs = "") {
+  return `<path d="M ${gaugePoint(from).join(" ")} A ${gr} ${gr} 0 0 1 ${gaugePoint(to).join(" ")}" fill="none" stroke="${color}" stroke-width="${gw}" ${attrs}/>`;
+}
+const gaugeFill = (fraction, color) => gaugeArc(0, fraction, color, `style="filter:drop-shadow(0 0 5px ${color})"`);
+function gaugeSvg(value, endLabel, tip, marks) {
+  return `<svg class="gsvg" viewBox="0 0 140 78" role="img"><title>${tip.replace(/[<&]/g, "")}</title>${marks}` +
+    `<text x="${gx}" y="${gy - 6}" text-anchor="middle" class="gval">${value}</text>` +
+    `<text x="${gx - gr}" y="${gy + 11}" text-anchor="middle">0</text><text x="${gx + gr}" y="${gy + 11}" text-anchor="middle">${endLabel}</text></svg>`;
+}
+
+const minNetworkDays = 4;
+function networkWeek(brokerMatches, daysBack) {
+  const today = Date.parse(GENERATED.slice(0, 10));
+  let days = 0, connections = 0, matches = 0;
+  for (let i = daysBack; i < daysBack + 7; i++) {
+    const start = today - i * 24 * H, date = new Date(start).toISOString().slice(0, 10);
+    const count = brokerMatches.get(date);
+    // Downtime counts as zero only after the proxy's log begins.
+    if (!count || firstT > start + H) continue;
+    days++;
+    connections += byDay.get(date)?.connections ?? 0;
+    matches += count;
+  }
+  return days >= minNetworkDays ? { perMillion: connections / matches * 1e6, dailyMatches: matches / days } : null;
+}
 function drawNetwork() {
-  const day = t => new Date(t).toISOString().slice(0, 10);
-  const B = new Map(BROKER.map(([d, m, p, s]) => [d, { m, p, s }]));
-  const share = skip => {
-    const want = new Set();
-    for (let i = skip; i < skip + 7; i++) {
-      const k = day(now - i * 24 * H);
-      if (B.has(k) && firstT <= Date.parse(k) + H) want.add(k);
-    }
-    if (want.size < 4) return null;
-    let conn = 0, net = 0;
-    for (const r of rows) if (want.has(r.iso.slice(0, 10))) conn += r.c;
-    for (const k of want) net += B.get(k).m;
-    return net ? conn / net * 1e6 : null;
-  };
-  const netAvg = skip => { let n = 0, sum = 0; for (let i = skip; i < skip + 7; i++) { const b = B.get(day(now - i * 24 * H)); if (b) { n++; sum += b.m; } } return n ? sum / n : null; };
-  const last = BROKER.length ? BROKER[BROKER.length - 1] : null;
-  const cur = share(1), prev = share(8), avg = last && last[2] ? 1e6 / last[2] : null;
+  const brokerMatches = new Map(BROKER.map(([date, matches]) => [date, matches]));
+  const recent = networkWeek(brokerMatches, 1), previous = networkWeek(brokerMatches, 8);
+  const proxyIps = BROKER[BROKER.length - 1]?.[2];
   const word = $("netword"), when = s => new Date(s * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
-  if (cur == null || !avg) {
+  const fetched = NET_OK ? " · broker data fetched " + when(NET_OK) : "";
+  if (!recent || !proxyIps) {
     $("netcard").classList.add("wait");
-    $("netgauge").innerHTML = gauge(0, null, false, "network comparison: waiting for data");
+    $("netgauge").innerHTML = networkGauge(null, null, false, "network comparison: waiting for data");
     word.className = "dimw";
     word.textContent = "● waiting for data";
-    $("netmeta").textContent = NET_OK ? "needs 4 days of this proxy's summaries in the last week · broker data from " + when(NET_OK)
-      : NET_TRY ? "last download attempt " + when(NET_TRY) + " · next try within the hour" : "first download starts with the service";
+    $("netmeta").textContent = proxyIps ? `needs ${minNetworkDays} shared days of broker and proxy history in the last week` + fetched
+      : NET_TRY ? "last download attempt " + when(NET_TRY) : "first download starts with the service";
     return;
   }
+  const cur = recent.perMillion, prev = previous?.perMillion, avg = 1e6 / proxyIps;
   const x = cur / avg, xp = prev == null ? null : prev / avg;
-  // "falling" only when the network itself held steady: then the drop is this proxy's own
-  const nNow = netAvg(1), nPrev = netAvg(8);
-  const fell = prev != null && cur < prev * .75 && nNow && nPrev && Math.abs(nNow / nPrev - 1) < .10;
-  $("netgauge").innerHTML = gauge(x, xp, fell, `${cur.toFixed(0)} per million of all Snowflake client matches over 7 days = ×${x.toFixed(1)} the average over all ${last[2].toLocaleString("en-US")} proxy IPs the broker saw that day, most of them short-lived browser proxies`);
-  word.textContent = fell ? "● falling" : x >= 1.25 ? "● above avg" : x >= .8 ? "● average" : "● below avg";
-  word.className = fell ? "down" : x >= 1.25 ? "up" : x >= .8 ? "" : "dimw";
+  const fell = previous !== null && cur < prev * .75 && Math.abs(recent.dailyMatches / previous.dailyMatches - 1) < .10;
+  const ips = proxyIps.toLocaleString("en-US");
+  $("netgauge").innerHTML = networkGauge(x, xp, fell, `${cur.toFixed(0)} per million of all Snowflake client matches on the compared days = ×${x.toFixed(1)} the average over all ${ips} proxy IPs on the latest broker day, most of them short-lived browser proxies`);
+  const [label, css] = fell ? ["falling", "down"] : x >= 1.25 ? ["above avg", "up"] : x >= .8 ? ["average", ""] : ["below avg", "dimw"];
+  word.textContent = "● " + label;
+  word.className = css;
   $("netdetail").innerHTML = `<b>${cur.toFixed(0)}</b> per M of all matches`;
-  $("netmeta").textContent = (prev != null ? `prev 7d ${prev.toFixed(0)} per M · ` : "") + `avg over ${last[2].toLocaleString("en-US")} proxy IPs/day, mostly browser · broker data ${when(NET_OK)}`;
+  $("netmeta").textContent = (prev != null ? `prev 7d ${prev.toFixed(0)} per M · ` : "") + `avg over ${ips} proxy IPs/day, mostly browser` + fetched;
 }
-// arc 0–10× the average; grey up to 1× (the average), faint tint above it; white mark = previous 7 days
-function gauge(x, xp, warn, tip) {
-  const MAX = 10, cx = 70, cy = 66, r = 54, sw = 11, f = v => Math.max(0, Math.min(1, v / MAX));
-  const at = (v, rr) => { const a = Math.PI * (1 - f(v)); return [cx + rr * Math.cos(a), cy - rr * Math.sin(a)]; };
-  const seg = (v0, v1) => { const [x0, y0] = at(v0, r), [x1, y1] = at(v1, r); return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r} ${r} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`; };
-  const tick = (v, color, w) => { const [x1, y1] = at(v, r - sw / 2 - 3), [x2, y2] = at(v, r + sw / 2 + 3); return `<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="${color}" stroke-width="${w}"/>`; };
-  const col = warn ? "var(--amber)" : "var(--cyan)";
-  let s = `<svg class="gsvg" viewBox="0 0 140 78" role="img"><title></title>` +
-    `<path d="${seg(0, 1)}" fill="none" stroke="var(--faint)" stroke-width="${sw}"/>` +
-    `<path d="${seg(1, MAX)}" fill="none" stroke="var(--cyan)" stroke-opacity=".22" stroke-width="${sw}"/>`;
-  if (x > 0) s += `<path d="${seg(0, x)}" fill="none" stroke="${col}" stroke-width="${sw}" style="filter:drop-shadow(0 0 5px ${col})"/>`;
-  s += tick(1, "var(--dim)", 1.5);
-  if (xp != null) s += tick(xp, "var(--fg)", 2);
-  s += `<text x="${cx}" y="${cy - 6}" text-anchor="middle" class="gval">${x > 0 ? "×" + (x >= 10 ? Math.round(x) : x.toFixed(1)) : "—"}</text>` +
-    `<text x="${cx - r}" y="${cy + 11}" text-anchor="middle">0</text><text x="${cx + r}" y="${cy + 11}" text-anchor="middle">${MAX}×</text></svg>`;
-  return s.replace("<title></title>", "<title>" + tip.replace(/[<&]/g, "") + "</title>");
+function networkGauge(x, xp, warn, tip) {
+  const max = 10;
+  const tick = (v, color, width) => {
+    const [x1, y1] = gaugePoint(v / max, gr - gw / 2 - 3), [x2, y2] = gaugePoint(v / max, gr + gw / 2 + 3);
+    return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="${width}"/>`;
+  };
+  let marks = gaugeArc(0, 1 / max, "var(--faint)") + gaugeArc(1 / max, 1, "var(--cyan)", 'stroke-opacity=".22"');
+  if (x > 0) marks += gaugeFill(x / max, warn ? "var(--amber)" : "var(--cyan)");
+  marks += tick(1, "var(--dim)", 1.5);
+  if (xp != null) marks += tick(xp, "var(--fg)", 2);
+  return gaugeSvg(x == null ? "—" : "×" + (x >= max ? Math.round(x) : x.toFixed(1)), `${max}×`, tip, marks);
 }
 drawNetwork();
 
 // UDP ports in use right now / ports in the range (ports, not clients: one client may hold several)
 function drawPorts() {
-  if (!PORTS || !PORTS[1]) { $("portgauge").innerHTML = pctGauge(0, "ports unreadable"); $("portword").textContent = "● no data"; $("portword").className = "dimw"; $("portmeta").textContent = "/proc/net/udp was not readable"; return; }
-  const [used, total] = PORTS, pct = used / total * 100;
-  $("portgauge").innerHTML = pctGauge(pct, `${used} of ${total} UDP ports in use`);
   const w = $("portword");
-  w.textContent = pct >= 90 ? "● at cap" : pct >= 75 ? "● busy" : "● headroom";
-  w.className = pct >= 90 ? "bad" : pct >= 75 ? "down" : "up";
+  if (!PORTS || !PORTS[1]) {
+    $("portgauge").innerHTML = pctGauge(null, "var(--dim)", "ports unreadable");
+    w.textContent = "● no data";
+    w.className = "dimw";
+    $("portmeta").textContent = "UDP port data unavailable";
+    return;
+  }
+  const [used, total] = PORTS, pct = used / total * 100;
+  const [label, css, color] = pct >= 90 ? ["near cap", "bad", "var(--red)"] : pct >= 75 ? ["busy", "down", "var(--amber)"] : ["headroom", "up", "var(--green)"];
+  $("portgauge").innerHTML = pctGauge(pct, color, `${used} of ${total} UDP ports in use`);
+  w.textContent = "● " + label;
+  w.className = css;
   $("portdetail").innerHTML = `<b>${used}</b> / ${total} UDP ports`;
-  $("portmeta").textContent = "of the proxy's range · when it is full, new client connections fail";
+  $("portmeta").textContent = "of the proxy's range · availability varies by address";
 }
-function pctGauge(pct, tip) {
-  const cx = 70, cy = 66, r = 54, sw = 11, f = v => Math.max(0, Math.min(1, v / 100));
-  const at = v => { const a = Math.PI * (1 - f(v)); return [cx + r * Math.cos(a), cy - r * Math.sin(a)]; };
-  const arc = v => { const [x, y] = at(v); return `M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)}`; };
-  const col = pct >= 90 ? "var(--red)" : pct >= 75 ? "var(--amber)" : "var(--green)";
-  let s = `<svg class="gsvg" viewBox="0 0 140 78" role="img"><title></title><path d="${arc(100)}" fill="none" stroke="var(--faint)" stroke-width="${sw}"/>`;
-  if (pct > 0.5) s += `<path d="${arc(pct)}" fill="none" stroke="${col}" stroke-width="${sw}" style="filter:drop-shadow(0 0 5px ${col})"/>`;
-  s += `<text x="${cx}" y="${cy - 6}" text-anchor="middle" class="gval">${Math.round(pct)}%</text>` +
-    `<text x="${cx - r}" y="${cy + 11}" text-anchor="middle">0</text><text x="${cx + r}" y="${cy + 11}" text-anchor="middle">100</text></svg>`;
-  return s.replace("<title></title>", "<title>" + tip.replace(/[<&]/g, "") + "</title>");
+function pctGauge(pct, color, tip) {
+  const marks = gaugeArc(0, 1, "var(--faint)") + (pct > 0.5 ? gaugeFill(pct / 100, color) : "");
+  return gaugeSvg(pct == null ? "—" : `${Math.round(pct)}%`, "100", tip, marks);
 }
 drawPorts();
 

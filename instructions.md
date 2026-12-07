@@ -28,16 +28,18 @@ To turn a moderate or strict proxy into an open one, open this service's **Proxy
 
 ### Reading the figures
 
-Everything on the dashboard comes from the proxy's own hourly summaries, so a figure is up to an hour behind and "0 connections" in the first hour is normal. The history lives on this server and survives restarts and updates.
+The proxy's hourly summaries drive its bandwidth and connection history. These figures can be up to an hour behind, and "0 connections" in the first hour is normal. The history lives on this server and survives restarts and updates.
 
 The 24-hour and 7-day figures are rolling windows ending now, and the arrow next to each compares it with the window before; it appears once the history covers both. The seven-day sparkline uses the same rolling window, with a bucket for each 24 hours even if no summaries were logged. The daily average and its sparkline use logged hours, not elapsed calendar days. The country list ranks the clients the proxy has served since it last started — it starts over when the service restarts — and counts clients whose location could not be determined as **Unknown**. The heatmap groups summaries by the weekday and hour in which they end, in UTC, rather than the hour in which traffic occurred; empty cells have no summaries yet. The status line at the top shows the NAT type and live uptime, and turns amber if no hourly summary has arrived for two hours.
 
 ### Ports in use
 
-The **Ports in use** gauge shows how many of the 250 UDP ports in the proxy's range are in use right now. One client can hold more than one port, so this is not a client count. **at cap** (90 % or more) means the range is nearly full; once it is full, new client connections fail until ports are freed.
+The **Ports in use** gauge shows how many of the 250 UDP port numbers in the proxy's range are in use right now. One client can hold several ports, and a port in use on one address can be free on another. **Near cap** means at least 90% of the port numbers are in use, not that the proxy has stopped accepting connections.
 
 ### Comparing with the Snowflake network
 
-The **Network share** card next to the Ports in use gauge shows how much of all Snowflake traffic your proxy carries: per million of all client connections the network made over the last 7 days, and as a multiple of an average proxy (×1 is average; the grey part of the arc runs up to it). The average is taken over every proxy IP address the broker saw that day, and most of those are short-lived browser-extension proxies, so an always-on server like yours will nearly always read above average. It is not a ranking among always-on proxies. A white mark shows the week before, and the word below says whether your proxy is above or below average. It turns amber ("falling") if your share dropped by more than a quarter while the network as a whole held steady, which points at your proxy, for example a closed port range, rather than at the network.
+The **Network share** card compares your proxy's completed connections with the broker's client matches over the last 7 complete UTC days. It waits until your history and the broker's have at least 4 days in common. The white mark shows the previous week when it has enough data. **Falling** means your share dropped by more than a quarter while network matches per day held steady; it does not identify the cause.
 
-For this, the service downloads the public statistics page of the Snowflake broker (snowflake-broker.torproject.net) once a day — the same server your proxy is already in contact with all the time. Nothing about your proxy is sent. The first figures appear once your proxy has 4 days of hourly summaries.
+The gauge uses ×1 for the average across the proxy IP addresses the broker saw on its latest day. Most are short-lived browser proxies, so an always-on server often reads above average. This is not a ranking among always-on proxies.
+
+The service downloads the broker's public statistics about once a day from `snowflake-broker.torproject.net`, the same host your proxy already contacts. This request does not send your proxy's statistics.
